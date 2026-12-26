@@ -26,6 +26,8 @@ import {
   EMOJI_MAX,
   ITEM_TEXT_MAX,
   itemKey,
+  makeTrip,
+  reconcileEdits,
   mergeStates,
   normalizeText,
   nowIso,
@@ -35,7 +37,7 @@ import {
   truncateChars,
   uid,
   withDeletionTombstones
-} from './state.core.js?v=8';
+} from './state.core.js?v=9';
 
 /* =============================================================================
    Maleta · app.js
@@ -55,7 +57,7 @@ const BACKUP_VERSION = 1;
    app viene de dos despliegues distintos: botones nuevos sin el código que
    los escucha, o al revés. Eso pasó de verdad (el botón "Comparar listas" no
    hacía nada) y era un fallo mudo, así que ahora se detecta y se repara. */
-const APP_BUILD = '8';
+const APP_BUILD = '9';
 const BUILD_HEAL_KEY = 'maleta_build_heal_v1';
 
 const APP_ID = 'maleta-checklist';
@@ -198,8 +200,21 @@ let remoteChangesWaiting = false;
 let lastVersionWriteAt = 0;
 let lastVersionState = null;
 
-// Revisión conocida del documento, para detectar edición concurrente.
-let knownRevision = 0;
+// Último estado que se mostró, antes de aplicar las ediciones locales.
+let displayedBase = null;
+let saveQueue = Promise.resolve();
+const localSelection = 'maleta.selected.v1';
+
+function rememberSelection() {
+  try { localStorage.setItem(localSelection, state.activeListId); } catch {}
+}
+
+function restoreSelection() {
+  try {
+    const selected = localStorage.getItem(localSelection);
+    if (state.lists.some(l => l.id === selected)) state.activeListId = selected;
+  } catch {}
+}
 
 function isAllowedEmail(email) {
   return ALLOWED_EMAILS.includes(safeString(email).trim().toLowerCase());
@@ -247,7 +262,8 @@ function paintSyncStatus() {
     return;
   }
 
-  el.textContent = lastSavedAt ? `Sincronizado ${lastSavedAt}` : 'Sincronizado';
+  el.textContent = 'Al día';
+  el.title = lastSavedAt ? 'Último guardado ' + lastSavedAt : 'Sincronizado';
   el.dataset.state = 'synced';
 }
 
@@ -282,7 +298,10 @@ function showAppShell() {
   const gate = $('authGate');
 
   if (gate) gate.hidden = true;
-  if (app) app.hidden = false;
+  if (app) {
+    app.hidden = false;
+    app.inert = !initialRemoteLoaded;
+  }
 }
 
 function createRemotePayload(rawState) {
@@ -299,10 +318,6 @@ function createRemotePayload(rawState) {
   };
 }
 
-function readRemoteState(snapshotData) {
-  const payload = snapshotData?.data || snapshotData?.state || snapshotData;
-  return sanitizeState(payload).state;
-}
 
 /* ────────────────────────────────────────────────────────────────────────────
    RED DE SEGURIDAD
@@ -402,48 +417,38 @@ async function writeVersionSnapshot(cleanState) {
    escribir pisaba al otro en silencio. Ahora la transacción compara la
    revisión: si el remoto avanzó desde lo último que confirmamos, fusionamos
    en vez de sobrescribir. */
-async function commitState(cleanState) {
-  let finalState = cleanState;
-
-  await runTransaction(db, async transaction => {
+async function commitState(local, base) {
+  return runTransaction(db, async transaction => {
     const snapshot = await transaction.get(sharedStateRef);
-    let toWrite = cleanState;
-
-    if (snapshot.exists()) {
-      const remoteData = snapshot.data();
-      const remoteRevision = Number(remoteData?.revision) || 0;
-
-      if (remoteRevision > knownRevision) {
-        /* Alguien más escribió mientras editábamos: unimos los dos estados.
-
-           Le pasamos el payload REMOTO EN CRUDO, no saneado: sanear primero
-           le cambia el id a un ítem duplicado, y entonces su tumba ya no lo
-           reconoce y el borrado se deshace. mergeStates sabe leer el sobre y
-           sanea los dos lados con las tumbas ya unidas.
-
-           doneStrategy 'incoming': lo que llega es lo que el usuario acabó de
-           hacer acá. Sin esto, desmarcar un ítem que la otra persona tenía
-           marcado no servía de nada (el marcado era pegajoso). */
-        toWrite = mergeStates(remoteData, cleanState, { doneStrategy: 'incoming' });
-        console.info('Fusión por edición concurrente:', summarizeState(toWrite));
-      }
-
-      knownRevision = Math.max(knownRevision, remoteRevision);
+    if (!snapshot.exists() || !base) throw new Error('Carga la lista compartida antes de guardar');
+    const remote = snapshot.data();
+    const validated = sanitizeState(remote.data || remote.state || remote);
+    if (!validated.ok || validated.report.itemsDropped || validated.report.listsDropped) {
+      throw new Error('Datos remotos incompletos. Guardado detenido.');
     }
-
-    finalState = toWrite;
-    transaction.set(
-      sharedStateRef,
-      { ...createRemotePayload(toWrite), revision: knownRevision + 1 },
-      { merge: true }
-    );
+    const revision = Number(remote.revision) || 0;
+    const latest = validated.state;
+    const written = JSON.stringify(latest) === JSON.stringify(base)
+      ? deepClone(local)
+      : reconcileEdits(latest, base, local);
+    written.activeListId = latest.activeListId;
+    if (written.lists.length > 100 || written.items.length > 5000) {
+      throw new Error('Límite de listas o ítems alcanzado');
+    }
+    transaction.set(sharedStateRef, {
+      ...createRemotePayload(written), revision: revision + 1
+    }, { merge: true });
+    return written;
   });
-
-  knownRevision += 1;
-  return finalState;
 }
 
-async function flushSave() {
+function flushSave() {
+  saveQueue = saveQueue.then(writeChanges, writeChanges);
+  return saveQueue;
+}
+
+async function writeChanges() {
+  if (!hasUnsavedLocalEdits()) return true;
   if (!currentUser || !isAllowedEmail(currentUser.email)) {
     showToast('Inicia sesión con una cuenta autorizada');
     return false;
@@ -470,7 +475,9 @@ async function flushSave() {
     saveInFlight = true;
     setSyncStatus('');
 
-    const written = await commitState(state);
+    const sent = deepClone(state);
+    const written = await commitState(sent, displayedBase);
+    displayedBase = deepClone(written);
 
     savedEditSeq = seqAtWrite;
 
@@ -479,14 +486,14 @@ async function flushSave() {
       minute: '2-digit'
     });
 
-    // Si la transacción fusionó con cambios de la otra persona, adoptamos el
-    // resultado — pero solo si la pantalla no avanzó mientras escribíamos.
-    const mergedSomething = summarizeState(written).items !== summarizeState(state).items;
-
-    if (mergedSomething && localEditSeq === seqAtWrite) {
-      state = written;
+    // Si hubo más toques durante la escritura, conserva las diferencias.
+    const selected = state.activeListId;
+    const next = localEditSeq === seqAtWrite ? deepClone(written)
+      : reconcileEdits(written, sent, state);
+    if (next.lists.some(l => l.id === selected)) next.activeListId = selected;
+    if (JSON.stringify(next) !== JSON.stringify(state)) {
+      state = next;
       render();
-      showToast('Se combinaron cambios de la otra persona');
     }
 
     if (shouldWriteVersion(written)) await writeVersionSnapshot(written);
@@ -494,7 +501,7 @@ async function flushSave() {
     return true;
   } catch (error) {
     console.error(error);
-    showToast('No se pudo guardar en Firebase');
+    showToast('Toca el estado de guardado para reintentar', 5000);
     setSyncStatus('Error al guardar');
     return false;
   } finally {
@@ -568,13 +575,17 @@ function adoptRemoteState() {
   pendingRemoteState = null;
   remoteChangesWaiting = false;
 
-  const changed = JSON.stringify(incoming) !== JSON.stringify(state);
+  displayedBase = deepClone(incoming);
+
+  const was = JSON.stringify(state);
   state = incoming;
+  restoreSelection();
+  const changed = was !== JSON.stringify(state);
 
   // Lo remoto y la pantalla coinciden: ya no hay nada pendiente.
   savedEditSeq = localEditSeq;
 
-  if (changed) render();
+  if (changed || !initialRemoteLoaded) render();
   paintSyncStatus();
 }
 
@@ -588,6 +599,7 @@ function stopRemoteSync() {
 function startRemoteSync() {
   stopRemoteSync();
   initialRemoteLoaded = false;
+  displayedBase = null;
   pendingRemoteState = null;
   remoteChangesWaiting = false;
   savedEditSeq = localEditSeq;
@@ -598,20 +610,19 @@ function startRemoteSync() {
     async snapshot => {
       try {
         if (!snapshot.exists()) {
-          // NO crear el documento automáticamente: si algo falló y el doc
-          // desapareció, escribir aquí borraría de forma definitiva lo que
-          // hubiera. Mostramos el estado vacío solo en memoria y avisamos.
-          state = defaultState();
-          initialRemoteLoaded = true;
-          showAppShell();
-          render();
-          setSyncStatus('Sin datos');
-          showToast('No hay datos guardados en Firebase. No se escribió nada.');
+          // No crear el documento ni permitir escrituras con una lectura vacía.
+          initialRemoteLoaded = false;
+          showAuthGate('Sin datos compartidos. Vuelve a abrir la app con conexión.');
           return;
         } else {
           const remoteData = snapshot.data();
-          const remoteState = readRemoteState(remoteData);
-          knownRevision = Math.max(knownRevision, Number(remoteData?.revision) || 0);
+          const checked = sanitizeState(remoteData.data || remoteData.state || remoteData);
+          if (!checked.ok || checked.report.itemsDropped || checked.report.listsDropped) {
+            initialRemoteLoaded = false;
+            showAuthGate('Lectura incompleta. Se detuvo la edición para proteger las listas.');
+            return;
+          }
+          const remoteState = checked.state;
 
           // Firestore nos confirmó este contenido: se vuelve la referencia
           // para detectar escrituras destructivas, y queda copiado localmente.
@@ -622,14 +633,7 @@ function startRemoteSync() {
 
           pendingRemoteState = remoteState;
 
-          /* Acá estaba el bug: antes se hacía `state = remoteState` en cada
-             snapshot. El eco de nuestro propio guardado llegaba con el estado
-             de hace un segundo y borraba los ítems marcados después, así que
-             marcar rápido tres cosas desmarcaba las dos últimas.
-
-             Regla nueva: si la pantalla tiene cambios sin guardar, ella manda.
-             Lo remoto espera; la fusión real la hace commitState comparando
-             revisiones. */
+          // No reemplazar cambios pendientes con el eco del guardado anterior.
           if (!initialRemoteLoaded || !hasUnsavedLocalEdits()) {
             adoptRemoteState();
           } else {
@@ -666,6 +670,7 @@ async function loginWithGoogle() {
 }
 
 async function logout() {
+  if (hasUnsavedLocalEdits() && !await flushSave()) return;
   stopRemoteSync();
   currentUser = null;
   initialRemoteLoaded = false;
@@ -771,7 +776,7 @@ async function importFromFile(file) {
 
   const sanitized = sanitizeState(parsed);
 
-  if (!sanitized.ok && !sanitized.state) {
+  if (!sanitized.ok || sanitized.report.itemsDropped || sanitized.report.listsDropped) {
     showToast('Respaldo inválido');
     return;
   }
@@ -842,7 +847,7 @@ function applyDeletion(nextState) {
 function selectList(id) {
   if (!state.lists.find(list => list.id === id)) return false;
   state.activeListId = id;
-  save();
+  rememberSelection();
   return true;
 }
 
@@ -903,6 +908,13 @@ function addItem(text, emoji = '', listId) {
   return item;
 }
 
+function templateOptions(item) {
+  const options = {};
+  if (typeof item.essential === 'boolean') options.essential = item.essential;
+  if (item.shared) options.shared = true;
+  return options;
+}
+
 function duplicateItemToList(itemId, targetListId) {
   const source = state.items.find(item => item.id === itemId);
   const cleanTargetId = safeString(targetListId).trim();
@@ -929,6 +941,7 @@ function duplicateItemToList(itemId, targetListId) {
   const copy = addItem(source.text, source.emoji, cleanTargetId);
   if (!copy) return { ok: false, reason: 'create-failed' };
 
+  Object.assign(copy, templateOptions(source));
   return { ok: true, item: copy };
 }
 
@@ -954,6 +967,7 @@ function copyListItems(sourceListId, targetListId, mode) {
   if (mode === 'replace') {
     // Borra todo lo de la lista destino y copia esta tal cual, en orden.
     const copies = sourceItems.map(source => ({
+      ...templateOptions(source),
       id: uid(),
       listId: cleanTarget,
       text: source.text,
@@ -985,6 +999,7 @@ function copyListItems(sourceListId, targetListId, mode) {
     }
     existing.add(fp);
     copies.push({
+      ...templateOptions(source),
       id: uid(),
       listId: cleanTarget,
       text: source.text,
@@ -1030,36 +1045,6 @@ function addItemsToList(listId, entries) {
   return copies.length;
 }
 
-function toggleItem(id) {
-  const item = state.items.find(entry => entry.id === id);
-  if (!item) return false;
-
-  item.done = !item.done;
-  save();
-  return true;
-}
-
-/* Marcar un ítem no necesita reconstruir el HTML de toda la lista: con
-   listas largas eso se siente lento y pierde el foco. Tocamos solo la fila
-   y el progreso, así el check aparece de una y se pueden marcar varios
-   seguidos sin esperar nada. */
-function patchItemRow(id) {
-  const item = state.items.find(entry => entry.id === id);
-  const row = $('list')?.querySelector(`.item[data-id="${CSS.escape(id)}"]`);
-
-  if (!item || !row) return false;
-
-  row.classList.toggle('isDone', Boolean(item.done));
-
-  const toggle = row.querySelector('.itemToggle');
-  if (toggle) {
-    toggle.textContent = item.done ? '✅' : '';
-    toggle.setAttribute('aria-label', item.done ? 'Desmarcar' : 'Marcar como listo');
-  }
-
-  return true;
-}
-
 function deleteItem(id) {
   if (!state.items.some(item => item.id === id)) return false;
 
@@ -1097,28 +1082,16 @@ function reorderActiveItems(orderedIds) {
   return true;
 }
 
-function resetItems() {
-  const items = getActiveItems();
-  items.forEach(item => {
-    item.done = false;
-  });
-  save();
-}
-
 function setAllDone(done) {
-  const items = getActiveItems();
-  items.forEach(item => {
-    item.done = Boolean(done);
-  });
-  save();
+  getActiveItems().filter(i => !i.skip).forEach(item => setChecked(item, done));
 }
 
 /* ────────────────────────────────────────────────────────────────────────────
    RENDER
 ──────────────────────────────────────────────────────────────────────────── */
 function render() {
-  const clean = sanitizeState(state).state;
-  state = clean;
+  state = sanitizeState(state).state;
+  rememberSelection();
 
   renderHero();
   renderItems();
@@ -1129,10 +1102,10 @@ function render() {
 
 function renderHero() {
   const activeList = getActiveList();
-  const items = getActiveItems();
+  const items = getActiveItems().filter(i => !i.skip);
   const total = items.length;
   const done = items.filter(item => item.done).length;
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const pct = total ? Math.round(done * 100 / total) : 0;
 
   const tripPill = $('tripPill');
   const progressText = $('progressText');
@@ -1140,101 +1113,424 @@ function renderHero() {
   const progressFill = $('progressFill');
   const progressBar = $('progressBar');
 
-  if (tripPill) tripPill.textContent = `${activeList.icon} ${activeList.name}`;
-  if (progressText) progressText.textContent = `${done}/${total}`;
+  if (tripPill) tripPill.textContent = `${activeList.icon} ${activeList.name} ▾`;
+  if (progressText) progressText.textContent = total === done ? (total ? "¡Todo listo!" : "Sin pendientes") : `Faltan ${total - done} de ${total}`;
   if (progressPct) progressPct.textContent = `${pct}%`;
   if (progressFill) progressFill.style.width = `${pct}%`;
   if (progressBar) progressBar.setAttribute('aria-valuenow', String(pct));
 
-  const disableBulk = total === 0;
-  [
-    'btnReset',
-    'btnSelectAll',
-    'btnUncheckAll',
-    'btnSelectAllFooter',
-    'btnUncheckAllFooter'
-  ].forEach(id => {
-    const el = $(id);
-    if (el) el.disabled = disableBulk;
-  });
+  $('progressText').classList.toggle('complete', total > 0 && total === done);
+}
+
+let view = 'pending';
+let lastList = '';
+let query = '';
+
+const personName = () => currentUser?.email === ALLOWED_EMAILS[0] ? 'Alek' : 'Cata';
+const places = ['', 'Maleta de Alek', 'Maleta de Cata', 'Moto', 'Musicala', 'Casa'];
+const groups = [
+  ['🔑 Antes de salir', /llave|documento|tarjeta|dinero|celular|iphone/],
+  ['🏍️ Moto', /moto|intercomunicador|casco|impermeable/],
+  ['🔌 Tecnología', /computador|cargador|smartwatch|audífono|pilas|tableta|control de video/],
+  ['🩹 Cuidado', /medicamento|tensiómetro|oxímetro|insulina|glucómetro|jeringa|tirilla|térmic/],
+  ['🎲 Juegos', /nintendo|videojuego|juego de mesa/],
+  ['🧼 Ropa y aseo', /ropa|dental|diente|enjuague|afeitar|gafas|lentes|gorrito/]
+];
+
+function optionsFor(lists) {
+  return lists.map(l => `<option value="${esc(l.id)}">${esc(l.icon)} ${esc(l.name)}</option>`).join('');
+}
+
+function isEssential(item) {
+  return item.essential ?? /llaves|documentos|^celulares$/i.test(item.text);
+}
+
+function stamp(item) {
+  item.by = personName();
+  item.checkedAt = nowIso();
+}
+
+function setChecked(item, done) {
+  item.done = done;
+  item.skip = false;
+  if (item.shared) item.alek = item.cata = done;
+  stamp(item);
+}
+
+function changeItem(item, update) {
+  const before = deepClone(item);
+  update(item);
+  const after = deepClone(item);
+  save();
+  renderHero();
+  renderItems();
+  const undoAction = () => {
+    const current = state.items.find(i => i.id === before.id);
+    if (!current || Object.keys(after).some(k => current[k] !== after[k]) ||
+        Object.keys(current).some(k => !(k in after))) {
+      showToast('El ítem cambió. Revisa la lista.');
+      return;
+    }
+    Object.assign(current, before);
+    for (const key of Object.keys(current)) if (!(key in before)) delete current[key];
+    save();
+    render();
+  };
+  showToast(item.skip ? 'Excluido por hoy' : item.done ? 'Listo' : 'Actualizado', 4200);
+  const undo = document.createElement('button');
+  undo.textContent = 'Deshacer';
+  undo.onclick = () => {
+    $('toast').classList.remove('show');
+    undoAction();
+  };
+  $('toast').append(undo);
+}
+
+function renderRow(item) {
+  const key = esc(item.id);
+  const note = [];
+  if (item.skip) note.push(getActiveList().phase === 'regreso' ? 'Se queda aquí' : 'Hoy no aplica');
+  if (item.place) note.push(item.place);
+  if (item.shared) note.push(`${Number(!!item.alek) + Number(!!item.cata)} de 2`);
+  if (item.by && item.checkedAt && Number.isFinite(Date.parse(item.checkedAt))) {
+    const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(item.checkedAt)) / 60000));
+    const when = minutes < 1 ? 'ahora' : minutes < 60 ? 'hace ' + minutes + ' min'
+      : new Date(item.checkedAt).toLocaleString('es-CO', {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+    note.push(item.by + ' · ' + when);
+  }
+  const label = [item.emoji, item.text].filter(Boolean).join(' ');
+  return `<div class="item${item.done ? ' isDone' : ''}" data-id="${key}">
+    ${view === 'sort' ? '<button class="itemDragHandle" aria-label="Mantén presionado y arrastra">⋮⋮</button>' : ''}
+    <div class="rowContent">
+      <button class="checkRow" data-task="check" aria-pressed="${item.done}">
+        <span class="mark">${item.skip ? '−' : item.done ? '✓' : ''}</span>
+        <span>${isEssential(item) ? '<b class="star">★</b> ' : ''}${esc(label)}
+          ${note.length ? '<small>' + esc(note.join(' · ')) + '</small>' : ''}
+        </span>
+      </button>
+      ${item.shared && !item.skip ? `<div class="duo">${['Alek','Cata'].map(person =>
+        `<button data-task="${person.toLowerCase()}" aria-pressed="${!!item[person.toLowerCase()]}">${person} ${item[person.toLowerCase()] ? '✓' : '○'}</button>`).join('')}</div>` : ''}
+    </div>
+    <button class="dots" data-task="details" aria-label="Opciones de ${esc(item.text)}">⋯</button>
+  </div>`;
 }
 
 function renderItems() {
+  const active = getActiveList();
   const items = getActiveItems();
   const container = $('list');
-  if (!container) return;
-
-  if (!items.length) {
-    container.innerHTML = `
-      <div class="emptyState">
-        <div class="emptyEmoji">🐾</div>
-        <strong>No hay ítems aquí.</strong>
-        <span>Agrega algo a la lista</span>
-      </div>
-    `;
-    return;
+  if (lastList !== active.id) {
+    lastList = active.id;
+    view = 'pending';
+    query = '';
+    container.scrollTop = 0;
   }
-
-  container.innerHTML = items.map(item => `
-    <div class="item${item.done ? ' isDone' : ''}" data-id="${esc(item.id)}">
-      <button
-        class="itemDragHandle"
-        type="button"
-        aria-label="Mantén presionado para cambiar el orden"
-        title="Mantén presionado y arrastra"
-      >
-        <span aria-hidden="true">⋮⋮</span>
-      </button>
-
-      <button
-        class="itemToggle"
-        type="button"
-        data-action="toggle"
-        data-id="${esc(item.id)}"
-        aria-label="${item.done ? 'Desmarcar' : 'Marcar como listo'}"
-      >
-        ${item.done ? '✅' : ''}
-      </button>
-
-      <span class="itemLabel">
-        ${item.emoji ? `${esc(item.emoji)} ` : ''}${esc(item.text)}
-      </span>
-
-      <button
-        class="itemEdit"
-        type="button"
-        data-action="edit-item"
-        data-id="${esc(item.id)}"
-        aria-label="Editar nombre del ítem"
-        title="Editar nombre"
-      >
-        ✎
-      </button>
-
-      <button
-        class="itemDuplicate"
-        type="button"
-        data-action="duplicate-item"
-        data-id="${esc(item.id)}"
-        aria-label="Duplicar ítem en otra lista"
-        title="Duplicar en otra lista"
-      >
-        ⧉
-      </button>
-
-      <button
-        class="itemDelete"
-        type="button"
-        data-action="delete-item"
-        data-id="${esc(item.id)}"
-        aria-label="Eliminar ítem"
-        title="Eliminar ítem"
-      >
-        ✕
-      </button>
-    </div>
-  `).join('');
+  $('filters').querySelectorAll('button').forEach(el => {
+    el.setAttribute('aria-pressed', String(el.dataset.view === view));
+  });
+  $('btnAddFooter').textContent = active.closed ? 'Repetir' : '＋ Agregar';
+  $('tripMenu').textContent = active.closed ? 'Historial' : active.phase === 'regreso' ? 'Cerrar viaje' : 'Salida';
+  const visible = items.filter(item => {
+    if (query && !normalizeText(item.text + ' ' + (item.place || '')).includes(query)) return false;
+    if (view === 'pending') return !item.done && !item.skip;
+    if (view === 'ready') return item.done && !item.skip;
+    if (view === 'essential') return isEssential(item) && !item.skip;
+    return true;
+  });
+  const sections = new Map();
+  for (const item of visible) {
+    const group = view === 'sort' ? 'Mantén presionado ⋮⋮ y arrastra' :
+      view === 'essential' ? 'Último vistazo' :
+      item.skip ? 'Apartados' : groups.find(([, match]) => match.test(item.text))?.[0] || '📦 Otros';
+    if (!sections.has(group)) sections.set(group, []);
+    sections.get(group).push(item);
+  }
+  const skipped = items.filter(i => i.skip);
+  const notes = [];
+  if (active.closed) notes.push('Salida archivada · Abre Historial para consultar el resumen.');
+  if (view === 'pending') {
+    const important = visible.filter(isEssential);
+    if (important.length) notes.push('★ ' + important.map(i => i.text).join(' · '));
+    if (skipped.length) notes.push((active.phase === 'regreso' ? 'Se quedan aquí' : 'Hoy no aplica') + ': ' + skipped.map(i => i.text).join(', '));
+  }
+  if (view === 'pending' && !query) {
+    const pairs = visible.filter(i => /^cargador/i.test(i.text) &&
+      items.some(other => other.done && !other.skip && i.text.toLowerCase().endsWith(other.text.toLowerCase())));
+    if (pairs.length) notes.push('🔌 Recuerda: ' + pairs.map(i => i.text).join(', '));
+  }
+  if (query) notes.unshift('Búsqueda: ' + query + ' · Toca Todos para salir');
+  const order = groups.map(group => group[0]);
+  const priority = title => order.includes(title) ? order.indexOf(title) : order.length;
+  const sorted = [...sections].sort(([a], [b]) => priority(a) - priority(b));
+  container.innerHTML = notes.map(n => `<div class="hint">${esc(n)}</div>`).join('') +
+    sorted.map(([title, rows]) =>
+      `<h3>${esc(title)} · ${rows.length}</h3>${rows.map(renderRow).join('')}`).join('') +
+    (visible.length ? '' : `<div class="emptyState"><strong>${query ? 'Sin coincidencias' :
+      view === 'pending' && items.length ? '¡Todo listo!' :
+      view === 'essential' ? 'Elige tus imprescindibles en ⋯' : 'Sin ítems en esta vista'}</strong>
+      <button class="btn" data-view="all">Ver todos</button></div>`);
 }
+
+function tools(title, content) {
+  $('toolsTitle').textContent = title;
+  $('toolsBody').innerHTML = content;
+  openModal('toolsOverlay', document.activeElement);
+}
+
+function choice(action, text, primary = false) {
+  return `<button class="btn full${primary ? ' primary' : ''}" data-tool="${action}">${esc(text)}</button>`;
+}
+
+let detailId;
+function details(item) {
+  detailId = item.id;
+  const returning = getActiveList().phase === 'regreso';
+  tools(item.text, `
+    ${choice('skip', item.skip ? 'Volver a incluir' : returning ? 'Se queda aquí' : 'Hoy no aplica')}
+    ${choice('star', isEssential(item) ? '★ Quitar de último vistazo' : '☆ Hacer imprescindible')}
+    ${choice('share', item.shared ? 'Usar una sola casilla' : 'Contar dos · Alek y Cata')}
+    <label class="field">Dónde quedó
+      <select class="select" id="location">${places.map(p => `<option value="${p}" ${p === item.place ? 'selected' : ''}>${p || 'Sin ubicación'}</option>`).join('')}</select>
+    </label>
+    ${choice('edit', 'Editar nombre')}${choice('copy', 'Duplicar en otra lista')}${choice('remove', 'Eliminar ítem')}`);
+}
+
+function tripMenu() {
+  const list = getActiveList();
+  tools('Salidas', `
+    ${choice('new', '＋ Nueva salida', true)}
+    ${!list.closed && list.phase !== 'regreso' ? choice('back', 'Preparar regreso') : ''}
+    ${list.phase ? choice('finish', list.closed ? 'Ver resumen' : 'Cerrar salida') : ''}
+    ${choice('repeat', 'Repetir esta lista desde cero')}
+    ${choice('history', 'Salidas anteriores')}`);
+}
+
+function plan() {
+  const bases = state.lists.filter(l => !l.phase);
+  const find = pattern => bases.find(l => pattern.test(l.name))?.id || '';
+  tools('Nueva salida', `
+    <label class="field">Nombre<input id="planName" class="input" maxlength="40" placeholder="Ej. Viernes en moto"></label>
+    <label class="field">Plan<select id="planType" class="select">
+      <option>Entre semana</option><option>Cita</option><option>Fin de semana</option><option>Personalizado</option>
+    </select></label>
+    <label class="field">Quién va<select class="select" id="travelers">
+      <option>Los dos</option><option>Alek</option><option>Cata</option>
+    </select></label>
+    <p class="modalHelp">Ajusta las listas que quieres combinar. Los nombres iguales entre listas se incluyen una sola vez.</p>
+    <div class="sources">${bases.map(l => `<label><input type="checkbox" value="${esc(l.id)}"> ${esc(l.icon)} ${esc(l.name)}</label>`).join('')}</div>
+    <label class="source"><input type="checkbox" id="moto"> 🏍️ Añadir equipo de moto de Hogar</label>
+    ${choice('create', 'Crear salida', true)}`);
+  function suggest() {
+    const type = $('planType').value;
+    const who = $('travelers').value;
+    const home = find(/^hogar$/i);
+    const week = [who !== 'Cata' && find(/alek/i), who !== 'Alek' && find(/cata.*semana/i)].filter(Boolean);
+    const ids = type === 'Cita' ? [find(/^cita$/i)] : type === 'Fin de semana' ? [home]
+      : type === 'Entre semana' ? (week.length ? week : [home]) : [];
+    document.querySelectorAll('.sources input').forEach(box => { box.checked = ids.includes(box.value); });
+  }
+  $('planType').onchange = suggest;
+  $('travelers').onchange = suggest;
+  suggest();
+}
+
+function startTrip(ids, name, returning = false, moto = false) {
+  const source = { ...state, items: [...state.items] };
+  if (moto) {
+    const home = source.lists.find(l => /^hogar$/i.test(l.name));
+    if (!home) return showToast('Falta la lista Hogar');
+    const bikes = getListItems(home.id).filter(i => groups[1][1].test(i.text));
+    source.items.push(...bikes.map(i => ({ ...i, listId: 'bike-group' })));
+    ids.push('bike-group');
+  }
+  const { list, items } = makeTrip(source, ids, name, returning);
+  if (!items.length) return showToast(returning ? 'Marca primero lo que llevas' : 'Elige una lista con ítems');
+  if (state.lists.length >= 100 || state.items.length + items.length > 5000) {
+    return showToast('Sin espacio. Exporta y elimina una salida antigua.');
+  }
+  state.lists.push(list);
+  state.items.push(...items);
+  state.activeListId = list.id;
+  closeModal('toolsOverlay');
+  render();
+  save();
+  showToast(`${items.length} pendientes · ${list.name}`);
+}
+function bindTripEvents() {
+  on('syncStatus', 'click', () => {
+    if (hasUnsavedLocalEdits() && !saveInFlight) flushSave();
+    else if (lastSavedAt) showToast('Último guardado: ' + lastSavedAt);
+  });
+  window.addEventListener('beforeunload', event => {
+    if (!hasUnsavedLocalEdits()) return;
+    event.preventDefault();
+    event.returnValue = true;
+  });
+  window.addEventListener('online', () => {
+    if (hasUnsavedLocalEdits() && currentUser) flushSave();
+  });
+  on('closeTools', 'click', () => closeModal('toolsOverlay'));
+  on('tripMenu', 'click', tripMenu);
+  on('moreTools', 'click', () => tools('Opciones',
+    '<label class="field">Buscar por nombre o ubicación<input class="input" id="searchItems" placeholder="Ej. llaves o moto"></label>' +
+    choice('search', 'Buscar en esta lista', true) + choice('sort', 'Organizar el orden') +
+    choice('lists', 'Mis listas y respaldos') + choice('all', 'Marcar todos los aplicables') +
+    choice('clear', 'Reiniciar esta lista')));
+  on('toolsBody', 'change', event => {
+    if (event.target.id !== 'location') return;
+    const item = getActiveItems().find(i => i.id === detailId);
+    if (!item || getActiveList().closed) return;
+    item.place = event.target.value;
+    save();
+    render();
+    closeModal('toolsOverlay');
+  });
+  on('toolsBody', 'keydown', e => {
+    if (e.key === 'Enter' && e.target.id === 'searchItems') $('toolsBody').querySelector('[data-tool=search]').click();
+  });
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-view], [data-task], [data-tool]');
+    if (!button) return;
+    const { view: filter, task, tool } = button.dataset;
+    if (getActiveList().closed && (task || ['clear','all','sort'].includes(tool))) {
+      showToast('Salida archivada. Repítela para empezar otra.');
+      return;
+    }
+    if (filter) {
+      view = filter;
+      query = '';
+      renderItems();
+      $('list').scrollTop = 0;
+      return;
+    }
+    if (task) {
+      const row = button.closest('.item');
+      const item = getActiveItems().find(i => i.id === row.dataset.id);
+      if (!item) return;
+      if (task === 'details') return details(item);
+      if (task === 'check' && item.shared && !item.done && !item.skip) {
+        showToast('Marca a cada persona por separado');
+        return;
+      }
+      changeItem(item, i => {
+        if (task === 'check') setChecked(i, !i.done);
+        else {
+          i[task] = !i[task];
+          i.done = Boolean(i.alek && i.cata);
+          stamp(i);
+        }
+      });
+      return;
+    }
+    const list = getActiveList();
+    const item = getActiveItems().find(i => i.id === detailId);
+    const close = () => closeModal('toolsOverlay');
+    const date = new Date().toLocaleDateString('es-CO', {day:'numeric',month:'short'});
+    switch (tool) {
+      case 'new': return plan();
+      case 'create': {
+        const ids = [...document.querySelectorAll('.sources input:checked')].map(box => box.value);
+        const name = $('planName').value.trim() || $('planType').value + ' · ' + date;
+        return startTrip(ids, name, false, $('moto').checked);
+      }
+      case 'back': {
+        const count = getActiveItems().filter(i => i.done && !i.skip).length;
+        if (!count) return showToast('Marca primero lo que llevas');
+        tools('Preparar regreso', `<p>Se copiarán los ${count} elementos listos de <strong>${esc(list.name)}</strong> con su ubicación. Puedes agregar más al llegar.</p>
+          <label class="field">Nombre del regreso<input id="backName" class="input" maxlength="40" value="Vuelta · ${esc(list.name.slice(0,30))}"></label>
+          ${choice('confirmBack', 'Crear regreso', true)}`);
+        break;
+      }
+      case 'confirmBack': return startTrip([list.id], $('backName').value.trim() || 'Regreso ' + date, true);
+      case 'repeat': return startTrip([list.id], list.name.slice(0,27) + ' · ' + date);
+      case 'finish': {
+        const rows = getActiveItems();
+        const summary = [
+          ['Listos', rows.filter(i => i.done && !i.skip)],
+          [list.phase === 'regreso' ? 'Se quedan aquí' : 'Hoy no aplica', rows.filter(i => i.skip)],
+          ['Por ubicar', rows.filter(i => !i.done && !i.skip)]
+        ];
+        tools('Resumen de ' + list.name, summary.map(([title, entries]) =>
+          `<strong>${title} · ${entries.length}</strong><p class="modalHelp">${entries.map(i => esc(i.text + (i.place ? ' · ' + i.place : ''))).join(', ') || '—'}</p>`).join('') +
+          (list.closed ? '' : choice('closeTrip', 'Guardar en el historial', true)));
+        break;
+      }
+      case 'closeTrip':
+        list.closed = true;
+        save();
+        close();
+        render();
+        break;
+      case 'history': {
+        const trips = state.lists.filter(l => l.phase).reverse();
+        tools('Salidas anteriores', trips.map(l => {
+          const rows = getListItems(l.id);
+          return choice('open-' + l.id, l.icon + ' ' + l.name + ' · ' +
+            rows.filter(i => i.done && !i.skip).length + '/' + rows.filter(i => !i.skip).length +
+            (l.closed ? ' · Cerrada' : ''));
+        }).join('') || '<p>Aquí aparecerán las salidas que crees.</p>');
+        break;
+      }
+      case 'search':
+        query = normalizeText($('searchItems').value);
+        view = 'all';
+        close();
+        renderItems();
+        $('list').scrollTop = 0;
+        break;
+      case 'sort':
+        view = 'sort';
+        query = '';
+        close();
+        renderItems();
+        $('list').scrollTop = 0;
+        break;
+      case 'lists': openListsModal($('moreTools')); break;
+      case 'all':
+      case 'clear':
+        if (!confirm((tool === 'clear' ? '¿Quitar las marcas y ubicaciones de ' : '¿Marcar todo lo aplicable en ') + list.name + '?')) return;
+        if (tool === 'clear') {
+          getActiveItems().forEach(i => {
+            setChecked(i, false);
+            i.place = i.by = i.checkedAt = '';
+          });
+        } else setAllDone(true);
+        close();
+        save();
+        render();
+        break;
+      default:
+        if (tool.startsWith('open-')) {
+          if (selectList(tool.slice(5))) {
+            close();
+            render();
+          }
+          return;
+        }
+        if (!item) return showToast('Este ítem ya no está disponible');
+        close();
+        switch (tool) {
+          case 'star': item.essential = !isEssential(item); break;
+          case 'skip': return changeItem(item, i => { i.skip = !i.skip; stamp(i); });
+          case 'share':
+            item.shared = !item.shared;
+            item.alek = item.cata = item.done;
+            break;
+          case 'edit': return openEditItemModal(item.id, $('moreTools'));
+          case 'copy': return openDuplicateModal(item.id, $('moreTools'));
+          case 'remove':
+            if (!confirm('¿Eliminar «' + item.text + '» de esta lista?')) return;
+            deleteItem(item.id);
+            render();
+            return;
+          default: return;
+        }
+        save();
+        render();
+    }
+  });
+}
+
 
 function renderListsManager() {
   const container = $('listsList');
@@ -1249,7 +1545,7 @@ function renderListsManager() {
     return;
   }
 
-  container.innerHTML = state.lists.map(list => {
+  container.innerHTML = [...state.lists].sort((a,b) => Number(!!a.closed) - Number(!!b.closed)).map(list => {
     const count = getListItems(list.id).length;
     const isActive = list.id === state.activeListId;
     const canDelete = state.lists.length > 1;
@@ -1323,7 +1619,7 @@ function openModal(id, returnEl) {
   const overlay = $(id);
   if (!overlay) return;
 
-  ['addOverlay', 'editOverlay', 'duplicateOverlay', 'copyListOverlay', 'compareOverlay', 'listsOverlay'].forEach(otherId => {
+  ['toolsOverlay', 'addOverlay', 'editOverlay', 'duplicateOverlay', 'copyListOverlay', 'compareOverlay', 'listsOverlay'].forEach(otherId => {
     if (otherId !== id) hideModalSilently(otherId);
   });
 
@@ -1365,7 +1661,7 @@ function closeModal(id) {
 }
 
 function closeAllModals() {
-  ['addOverlay', 'editOverlay', 'duplicateOverlay', 'copyListOverlay', 'compareOverlay', 'listsOverlay'].forEach(hideModalSilently);
+  ['toolsOverlay', 'addOverlay', 'editOverlay', 'duplicateOverlay', 'copyListOverlay', 'compareOverlay', 'listsOverlay'].forEach(hideModalSilently);
   syncBodyScrollLock();
 }
 
@@ -1378,6 +1674,9 @@ function openAddModal(returnEl) {
   if (newName) newName.value = '';
   if (newEmoji) newEmoji.value = '';
 
+  $('keepInBase').checked = false;
+  $('baseList').innerHTML = optionsFor(state.lists.filter(l => !l.phase));
+  $('saveForLater').hidden = !getActiveList().phase || !$('baseList').options.length;
   openModal('addOverlay', returnEl);
 }
 
@@ -1677,13 +1976,22 @@ function doAddItem() {
     return;
   }
 
-  const created = addItem(text, emojiInput?.value || '', listSelect?.value || state.activeListId);
+  const target = listSelect?.value || state.activeListId;
+  const created = addItem(text, emojiInput?.value || '', target);
+  if (created && $('keepInBase').checked && getActiveList().phase && target === state.activeListId) {
+    const baseId = $('baseList').value;
+    if (baseId && !getListItems(baseId).some(i => normalizeText(i.text) === normalizeText(text))) {
+      addItem(text, emojiInput?.value || '', baseId);
+    }
+  }
   if (!created) {
     showToast('No se pudo agregar el ítem');
     return;
   }
 
   closeModal('addOverlay');
+  view = 'pending';
+  query = '';
   render();
   showToast('✅ Ítem agregado');
 }
@@ -1954,15 +2262,6 @@ function bindEvents() {
     const id = actionEl.dataset.id;
 
     switch (action) {
-      case 'toggle': {
-        if (!toggleItem(id)) break;
-
-        // Repintado quirúrgico; si por algo la fila no existe, render completo.
-        if (patchItemRow(id)) renderHero();
-        else render();
-        break;
-      }
-
       case 'delete-item': {
         if (deleteItem(id)) {
           render();
@@ -2021,8 +2320,13 @@ function bindEvents() {
   });
 
   // Abrir modales
-  on('btnAdd', 'click', () => openAddModal($('btnAdd')));
-  on('btnAddFooter', 'click', () => openAddModal($('btnAddFooter')));
+  on('btnAddFooter', 'click', () => {
+    if (getActiveList().closed) {
+      const list = getActiveList();
+      return startTrip([list.id], list.name.slice(0, 27) + ' · ' + new Date().toLocaleDateString('es-CO'));
+    }
+    openAddModal($('btnAddFooter'));
+  });
   on('btnSettings', 'click', () => openListsModal($('btnSettings')));
   on('tripPill', 'click', () => openListsModal($('tripPill')));
 
@@ -2114,38 +2418,9 @@ function bindEvents() {
     }
   });
 
-  // Acciones masivas
-  on('btnReset', 'click', () => {
-    resetItems();
-    render();
-    showToast('Lista reiniciada');
-  });
+  bindTripEvents();
 
-  on('btnSelectAll', 'click', () => {
-    setAllDone(true);
-    render();
-    showToast('Todo marcado');
-  });
-
-  on('btnUncheckAll', 'click', () => {
-    setAllDone(false);
-    render();
-    showToast('Todo desmarcado');
-  });
-
-  on('btnSelectAllFooter', 'click', () => {
-    setAllDone(true);
-    render();
-    showToast('Todo marcado');
-  });
-
-  on('btnUncheckAllFooter', 'click', () => {
-    setAllDone(false);
-    render();
-    showToast('Todo desmarcado');
-  });
-
-  // Exportar / importar
+  // Respaldos
   on('btnExportData', 'click', () => {
     const backup = exportData();
     const total = backup?.meta?.itemsCount ?? summarizeState(state).items;

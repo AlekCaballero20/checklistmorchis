@@ -8,7 +8,7 @@
    viendo la versión anterior indefinidamente. */
 /* Un solo número del que sale el nombre de la caché y las URLs versionadas.
    Tiene que coincidir con <meta name="app-build"> y con APP_BUILD en app.js. */
-const BUILD = '8';
+const BUILD = '9';
 const CACHE_NAME = `maleta-firebase-v${BUILD}`;
 
 /* Cuánto esperamos a la red antes de tirar de caché para un archivo de

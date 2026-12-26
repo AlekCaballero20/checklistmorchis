@@ -158,7 +158,10 @@ export function sanitizeList(rawList, usedIds) {
 
   const icon = truncateChars(safeString(rawList?.icon).trim(), EMOJI_MAX) || '🧾';
 
-  return { id, name, icon };
+  const list = { id, name, icon };
+  if (['ida', 'regreso'].includes(rawList.phase)) list.phase = rawList.phase;
+  if (typeof rawList.closed === 'boolean') list.closed = rawList.closed;
+  return list;
 }
 
 export function sanitizeItem(rawItem, validListIds, usedIds) {
@@ -175,7 +178,14 @@ export function sanitizeItem(rawItem, validListIds, usedIds) {
   const emoji = truncateChars(safeString(rawItem?.emoji).trim(), EMOJI_MAX);
   const done = safeBool(rawItem?.done);
 
-  return { id, listId, text, emoji, done };
+  const item = { id, listId, text, emoji, done };
+  for (const key of ['essential', 'skip', 'shared', 'alek', 'cata']) {
+    if (typeof rawItem[key] === 'boolean') item[key] = rawItem[key];
+  }
+  for (const key of ['place', 'by', 'checkedAt']) {
+    if (typeof rawItem[key] === 'string') item[key] = truncateChars(rawItem[key], 50);
+  }
+  return item;
 }
 
 export function sanitizeTombstone(raw) {
@@ -507,4 +517,68 @@ export function clearTombstones(rawState, idsToForget) {
 
   clean.deleted = clean.deleted.filter(entry => !forget.has(entry.id));
   return clean;
+}
+
+
+
+// Aplica solo las diferencias frente a lo que este dispositivo llegó a ver.
+// La unión de tumbas se hace antes de comparar para evitar resurrecciones.
+export function reconcileEdits(remote, base, local) {
+  const incoming = sanitizeState(local).state;
+  const original = sanitizeState(base).state;
+  const deleted = pruneTombstones([...remote.deleted || [], ...incoming.deleted]);
+  const result = sanitizeState({ ...remote, deleted }).state;
+  for (const collection of ['lists', 'items']) {
+    const previous = new Map(original[collection].map(row => [row.id, row]));
+    const current = new Map(result[collection].map(row => [row.id, row]));
+    for (const row of incoming[collection]) {
+      const before = previous.get(row.id);
+      const target = current.get(row.id);
+      if (!before && !target) {
+        result[collection].push(deepClone(row));
+        continue;
+      }
+      if (!target || !before) continue;
+      for (const key of new Set([...Object.keys(before), ...Object.keys(row)])) {
+        if (row[key] === before[key]) continue;
+        if (row[key] === undefined) delete target[key];
+        else target[key] = row[key];
+      }
+      if (target.shared) target.done = Boolean(target.alek && target.cata);
+    }
+  }
+  // Reordenar solo las listas cuyo orden cambió aquí.
+  for (const list of incoming.lists) {
+    const ids = rows => rows.filter(i => i.listId === list.id).map(i => i.id);
+    const oldIds = ids(original.items);
+    const newIds = ids(incoming.items);
+    if (oldIds.join() === newIds.join()) continue;
+    const rows = new Map(result.items.map(i => [i.id, i]));
+    const ordered = newIds.filter(id => rows.get(id)?.listId === list.id).map(id => rows.get(id));
+    let index = 0;
+    result.items = result.items.map(i => i.listId === list.id && newIds.includes(i.id)
+      ? ordered[index++] : i);
+  }
+  return sanitizeState(result).state;
+}
+
+export function makeTrip(source, listIds, name, returning = false) {
+  const list = { id: uid(), name: truncateChars(name.trim(), 40),
+    icon: returning ? '↩️' : '🧳', phase: returning ? 'regreso' : 'ida', closed: false };
+  const items = [];
+  const seen = new Map();
+  for (const listId of listIds) {
+    for (const item of source.items.filter(i => i.listId === listId)) {
+      if (returning && (!item.done || item.skip)) continue;
+      const key = normalizeText(item.text);
+      // Conservar repeticiones intencionales dentro de una misma lista.
+      if (seen.has(key) && seen.get(key) !== listId) continue;
+      seen.set(key, listId);
+      const copy = { ...item, id: uid(), listId: list.id, done: false };
+      for (const field of ['skip', 'by', 'checkedAt', 'alek', 'cata']) delete copy[field];
+      if (!returning) delete copy.place;
+      items.push(copy);
+    }
+  }
+  return { list, items };
 }

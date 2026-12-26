@@ -7,7 +7,7 @@
     content="width=device-width, initial-scale=1, viewport-fit=cover"
   />
 
-  <title>Maleta · Checklist</title>
+  <title>Checklist Morchis</title>
   <meta
     name="description"
     content="Checklist rápido con guardado en Firebase para organizar tus listas e ítems."
@@ -16,7 +16,7 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="Maleta" />
+  <meta name="apple-mobile-web-app-title" content="Checklist Morchis" />
 
   <!-- Versión del build.
 
@@ -29,7 +29,7 @@
        Al desplegar, subir juntos: este meta, las dos URLs de abajo,
        APP_BUILD en src/app.js, el import de state.core.js y BUILD en sw.js.
        El test test/version.test.js lo verifica para que no se olvide. -->
-  <meta name="app-build" content="8" />
+  <meta name="app-build" content="9" />
 
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
@@ -42,7 +42,7 @@
     rel="stylesheet"
   />
 
-  <link rel="stylesheet" href="./styles/main.css?v=8" />
+  <link rel="stylesheet" href="./styles/main.css?v=9" />
 </head>
 <body>
   <noscript>
@@ -54,7 +54,7 @@
   <div id="authGate" class="authGate" role="main" aria-labelledby="authTitle">
     <div class="authCard">
       <div class="authLogo" aria-hidden="true">🧳</div>
-      <h1 id="authTitle">Maleta</h1>
+      <h1 id="authTitle">Checklist Morchis</h1>
       <p>
         Checklist compartido con guardado en Firebase. Solo pueden entrar las cuentas autorizadas de Alek y Cata.
       </p>
@@ -71,13 +71,13 @@
       <div class="brand" aria-label="Marca de la aplicación">
         <div class="logoDot" aria-hidden="true"></div>
         <div class="brandText">
-          <h1 class="brandTitle">Maleta</h1>
-          <p class="brandSub">Guardado en Firebase</p>
+          <h1 class="brandTitle">Checklist Morchis</h1>
+          <p class="brandSub">Alek &amp; Cata</p>
         </div>
       </div>
 
       <div class="topActions">
-        <span id="syncStatus" class="syncStatus" aria-live="polite">Cargando…</span>
+        <button id="syncStatus" class="syncStatus" aria-live="polite" title="Estado de sincronización · Toca para reintentar">Cargando…</button>
         <span id="currentUserLabel" class="userLabel" hidden></span>
         <button
           id="btnLogout"
@@ -133,22 +133,11 @@
             </div>
           </div>
 
-          <div class="heroActions">
-            <button id="btnAdd" class="btn primary" type="button">
-              ＋ Agregar
-            </button>
-            <button id="btnReset" class="btn" type="button">
-              ↺ Reiniciar
-            </button>
-          </div>
-
-          <div class="heroQuick" aria-label="Acciones rápidas">
-            <button id="btnSelectAll" class="btn mini" type="button">
-              ✅ Marcar todo
-            </button>
-            <button id="btnUncheckAll" class="btn mini" type="button">
-              ⬜ Quitar todo
-            </button>
+          <div class="filters" id="filters" role="group" aria-label="Filtrar ítems">
+            <button data-view="pending">Pendientes</button>
+            <button data-view="all">Todos</button>
+            <button data-view="ready">Listos</button>
+            <button data-view="essential" title="Último vistazo" aria-label="Último vistazo">★</button>
           </div>
         </div>
       </section>
@@ -163,18 +152,21 @@
 
     <!-- Footer bar -->
     <footer class="bottombar" role="contentinfo" aria-label="Acciones inferiores">
-      <button id="btnSelectAllFooter" class="footerBtn" type="button">
-        ✅ Todo
-      </button>
-      <button id="btnUncheckAllFooter" class="footerBtn" type="button">
-        ⬜ Nada
-      </button>
-      <button id="btnAddFooter" class="footerBtn accent" type="button">
-        ＋ Agregar
-      </button>
+      <button id="tripMenu" class="footerBtn">Salida</button>
+      <button id="btnAddFooter" class="footerBtn accent">＋ Agregar</button>
+      <button id="moreTools" class="footerBtn">Más ···</button>
     </footer>
   </div>
 
+  <div id="toolsOverlay" class="modalOverlay" aria-hidden="true">
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="toolsTitle">
+      <div class="modalHeader">
+        <h2 class="modalTitle" id="toolsTitle"></h2>
+        <button class="closeBtn" id="closeTools" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="modalBody" id="toolsBody"></div>
+    </section>
+  </div>
   <!-- Toast -->
   <div
     id="toast"
@@ -241,6 +233,10 @@
           <select id="newItemList" class="select"></select>
         </label>
 
+        <div id="saveForLater" hidden>
+          <label><input type="checkbox" id="keepInBase"> Guardar también para futuras salidas en</label>
+          <select class="select" id="baseList"></select>
+        </div>
         <button id="btnCreate" class="btn primary full" type="button">
           Agregar a la lista
         </button>
@@ -587,7 +583,7 @@ Administra tus listas. Todo queda sincronizado en Firebase para las cuentas auto
     </div>
   </div>
 
-  <script type="module" src="./src/app.js?v=8"></script>
+  <script type="module" src="./src/app.js?v=9"></script>
   <script>
     if ("serviceWorker" in navigator) {
       /* Si un service worker nuevo toma el control DESPUÉS de que la página

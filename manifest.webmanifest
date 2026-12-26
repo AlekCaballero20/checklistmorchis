@@ -1,6 +1,6 @@
 {
-  "name": "Maleta · Checklist",
-  "short_name": "Maleta",
+  "name": "Checklist Morchis",
+  "short_name": "Morchis",
   "description": "Checklist rápido con guardado en Firebase",
   "start_url": "./",
   "display": "standalone",
